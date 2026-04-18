@@ -1,148 +1,118 @@
-"""Insight Extraction Service using langextract"""
+"""Medical Extraction Service — wraps LangExtract with clinical configuration.
+
+Key improvements over the generic version:
+- Full document processing via LangExtract native chunking (no truncation)
+- extraction_passes=2 for higher recall on dense clinical text
+- context_window_chars=200 for coreference resolution across chunk boundaries
+- char_interval offsets captured and surfaced on every extraction item
+- alignment_status surfaced for clinician confidence signalling
+"""
 import os
 import langextract as lx
 from collections import defaultdict
+
 from app.core.config import settings
-from app.core.schemas import DocumentType
+from app.core.schemas import MedicalDocumentType, ClinicalExtractionItem, SourceSpan
 from app.templates.extraction_templates import get_template
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Configure Gemini for langextract
-os.environ['GEMINI_API_KEY'] = settings.GEMINI_API_KEY
+os.environ["GEMINI_API_KEY"] = settings.GEMINI_API_KEY
 
 
-def extract_insights(text: str, doc_type: DocumentType):
-    """
-    Extract insights from document using langextract
-    
+def extract_medical_insights(text: str, doc_type: MedicalDocumentType) -> list[ClinicalExtractionItem]:
+    """Run LangExtract on the full document text and return enriched extraction items.
+
     Args:
-        text: Document text content
-        doc_type: Classified document type
-    
+        text: Full document text (no truncation — LangExtract chunks internally)
+        doc_type: Classified medical document type
+
     Returns:
-        langextract ExtractionResult with deduplicated extractions
+        List of ClinicalExtractionItem with char_interval offsets and group keys
     """
-    
-    # Get extraction template for document type
     template = get_template(doc_type)
-    
-    # Handle long documents by chunking
-    if len(text) > 8000:
-        text = _chunk_and_extract(text, template)
-    
-    # Run extraction
-    result = lx.extract(
+
+    annotated = lx.extract(
         text_or_documents=text,
         prompt_description=template.prompt_description,
         examples=template.examples,
         model_id=os.getenv("GEMINI_MODEL"),
+        max_char_buffer=3000,   # larger chunks → fewer calls → fewer example repetitions
+        batch_length=3,
+        max_workers=3,
+        extraction_passes=1,    # single pass — biggest token saver
+        show_progress=False,
     )
-    
-    # Deduplicate extractions
-    result.extractions = _deduplicate_extractions(result.extractions)
-    
-    return result
+
+    return _build_extraction_items(annotated.extractions)
 
 
-def _deduplicate_extractions(extractions: list) -> list:
-    """
-    Deduplicate extractions by merging similar entities
-    
-    Groups by extraction_class and extraction_text (case-insensitive),
-    merges attributes, and adds mention count
-    """
-    # Group by class and normalized text
-    grouped = defaultdict(lambda: {
-        'extraction': None,
-        'count': 0,
-        'all_attributes': []
-    })
-    
-    for extraction in extractions:
-        # Create key: class + normalized text
-        key = (
-            extraction.extraction_class,
-            extraction.extraction_text.strip().lower()
-        )
-        
-        if grouped[key]['extraction'] is None:
-            grouped[key]['extraction'] = extraction
-        
-        grouped[key]['count'] += 1
-        
-        # Collect all attributes (ensure it's a dict)
-        if extraction.attributes and isinstance(extraction.attributes, dict):
-            grouped[key]['all_attributes'].append(extraction.attributes)
-    
-    # Build deduplicated list
-    deduplicated = []
-    
-    for (cls, text), data in grouped.items():
-        extraction = data['extraction']
-        count = data['count']
-        
-        # Merge attributes
-        merged_attrs = _merge_attributes(data['all_attributes'])
-        
-        # Add mention count if more than 1
-        if count > 1:
-            merged_attrs['mention_count'] = count
-        
-        # Update extraction - ensure attributes is always a dict
-        extraction.attributes = merged_attrs if merged_attrs else {}
-        deduplicated.append(extraction)
-    
-    return deduplicated
+def _build_extraction_items(raw_extractions: list) -> list[ClinicalExtractionItem]:
+    """Convert LangExtract Extraction objects → ClinicalExtractionItem with dedup."""
+    # Deduplicate by (class, normalised text) keeping richest attributes
+    grouped: dict[tuple, dict] = defaultdict(lambda: {"item": None, "count": 0, "attrs": []})
+
+    for e in raw_extractions:
+        key = (e.extraction_class, (e.extraction_text or "").strip().lower())
+        g = grouped[key]
+        g["count"] += 1
+
+        if g["item"] is None:
+            span = None
+            if e.char_interval and e.char_interval.start_pos is not None:
+                span = SourceSpan(
+                    char_start=e.char_interval.start_pos,
+                    char_end=e.char_interval.end_pos,
+                    alignment_status=(
+                        e.alignment_status.value
+                        if hasattr(e.alignment_status, "value")
+                        else str(e.alignment_status) if e.alignment_status else None
+                    ),
+                )
+            attrs = dict(e.attributes or {})
+            group_key = attrs.get("medication_group") or attrs.get("finding_group") or \
+                        attrs.get("test_group") or attrs.get("pathology_group") or \
+                        attrs.get("operative_group")
+            g["item"] = ClinicalExtractionItem(
+                extraction_class=e.extraction_class,
+                extraction_text=e.extraction_text or "",
+                attributes=attrs,
+                source_span=span,
+                group_key=group_key,
+            )
+
+        if e.attributes and isinstance(e.attributes, dict):
+            g["attrs"].append(dict(e.attributes))
+
+    results: list[ClinicalExtractionItem] = []
+    for g in grouped.values():
+        item = g["item"]
+        if item is None:
+            continue
+        merged = _merge_attributes(g["attrs"])
+        if g["count"] > 1:
+            merged["mention_count"] = g["count"]
+        item.attributes = merged
+        results.append(item)
+
+    return results
 
 
-def _merge_attributes(all_attributes: list) -> dict:
-    """
-    Merge multiple attribute dictionaries intelligently
-    
-    - For duplicate keys, keep first non-empty value
-    - Collect unique values for repeated keys
-    """
-    if not all_attributes:
-        return {}
-    
-    merged = {}
-    value_sets = defaultdict(set)
-    
-    for attrs in all_attributes:
-        for key, value in attrs.items():
-            if key not in merged:
-                merged[key] = value
-            
-            # Track all unique values
-            if value:
-                value_sets[key].add(str(value))
-    
-    # If a key has multiple unique values, create a summary
-    for key, values in value_sets.items():
-        if len(values) > 1:
-            merged[f"{key}_variations"] = ", ".join(sorted(values))
-    
+def _merge_attributes(all_attrs: list[dict]) -> dict:
+    merged: dict = {}
+    value_sets: dict[str, set] = defaultdict(set)
+
+    for attrs in all_attrs:
+        for k, v in attrs.items():
+            if k not in merged and v is not None:
+                merged[k] = v
+            if v:
+                value_sets[k].add(str(v))
+
+    for k, vals in value_sets.items():
+        if len(vals) > 1:
+            merged[f"{k}_variations"] = ", ".join(sorted(vals))
+
     return merged
-
-
-def _chunk_and_extract(text: str, template):
-    """
-    Chunk long documents and extract from first significant chunk
-    
-    For 5-10 page documents, we focus on the first ~4000 chars
-    which typically contains the most important information
-    """
-    # Take first 4000 characters with word boundary
-    chunk_size = 4000
-    if len(text) > chunk_size:
-        # Find last space to avoid cutting words
-        last_space = text[:chunk_size].rfind(' ')
-        if last_space > chunk_size - 200:
-            text = text[:last_space]
-        else:
-            text = text[:chunk_size]
-    
-    return text

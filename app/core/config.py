@@ -25,11 +25,17 @@ class Settings(BaseSettings):
     # Cleanup
     CLEANUP_HOURS: int = int(os.getenv("CLEANUP_HOURS", "24"))
     
+    # Database
+    DB_PATH: str = os.getenv("DB_PATH", "outputs/medextract.db")
+
     # Supported file types
     ALLOWED_EXTENSIONS: set = {".pdf", ".docx", ".txt"}
     
+    API_BASE_URL: str = os.getenv("API_BASE_URL", "http://localhost:8000")
+
     class Config:
         env_file = ".env"
+        extra = "ignore"  # Ignore extra environment variables not defined in the model
 
 
 settings = Settings()

@@ -7,29 +7,19 @@ from fastapi import UploadFile
 from app.core.config import settings
 
 
-async def save_upload_file(file: UploadFile, job_id: str) -> str:
-    """
-    Save uploaded file to disk
-    
-    Args:
-        file: Uploaded file
-        job_id: Unique job identifier
-    
-    Returns:
-        Path to saved file
-    """
-    # Create upload directory for this job
-    upload_dir = os.path.join(settings.UPLOAD_DIR, job_id)
+async def save_upload_file(file: UploadFile, session_id: str) -> str:
+    """Save uploaded file to disk under outputs/uploads/{session_id}/"""
+    upload_dir = os.path.join(settings.UPLOAD_DIR, session_id)
     os.makedirs(upload_dir, exist_ok=True)
-    
-    # Save file
-    file_ext = os.path.splitext(file.filename)[1]
-    file_path = os.path.join(upload_dir, f"document{file_ext}")
-    
+
+    file_ext  = os.path.splitext(file.filename)[1]
+    safe_name = os.path.splitext(file.filename)[0].replace(" ", "_")[:40]
+    file_path = os.path.join(upload_dir, f"{safe_name}{file_ext}")
+
+    content = await file.read()
     with open(file_path, "wb") as f:
-        content = await file.read()
         f.write(content)
-    
+
     return file_path
 
 
